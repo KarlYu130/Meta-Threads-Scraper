@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import List, Dict, Any
 import yaml
@@ -108,34 +109,156 @@ def main():
     )
     parser = ThreadsParser()
     exporter = Exporter(output_dir=OUTPUT_DIR, data_dir=DATA_DIR)
-    all_results: List[Dict[str, Any]] = []
+    thread_results: List[Dict[str, Any]] = []
     for username in args.usernames:
         try:
             logger.info(f"Collecting threads for @{username} (offline={settings['use_offline']})")
             raw_items = scraper.fetch_user_threads(username=username, limit=settings["limit"])
+            if settings.get("dump_raw_items", False):
+                dump_path = DATA_DIR / "raw" / f"raw_{username}.json"
+                try:
+                    with open(dump_path, "w", encoding="utf-8") as f:
+                        json.dump(raw_items, f, ensure_ascii=False, indent=2)
+                    logger.info(f"Wrote raw dump -> {dump_path}")
+                except Exception as e:
+                    logger.warning(f"Failed to write raw dump for @{username}: {e}")
             parsed_items = [parser.parse_item(item, default_username=username) for item in raw_items]
             parsed_items = [p for p in parsed_items if p]  # drop None
             if not args.keep_empty:
                 parsed_items = [p for p in parsed_items if (p.get("text") or "").strip()]
-            all_results.extend(parsed_items)
+            thread_results.extend(parsed_items)
         except Exception as e:
             logger.exception(f"Failed to collect for @{username}: {e}")
-    if not all_results:
+    if not thread_results:
         logger.warning("No results collected. Exiting.")
         sys.exit(0)
+
+    reply_results: List[Dict[str, Any]] = []
+    if settings.get("scrape_replies", False):
+        threads_with_replies = []
+        skipped_zero = 0
+        skip_zero = bool(settings.get("skip_zero_replies", False))
+        for thread in thread_results:
+            rc = thread.get("reply_count")
+            if isinstance(rc, str) and rc.isdigit():
+                rc = int(rc)
+            if skip_zero and isinstance(rc, int) and rc == 0:
+                skipped_zero += 1
+                continue
+            threads_with_replies.append(thread)
+
+        if threads_with_replies:
+            max_workers = int(settings.get("replies_workers") or 4)
+            max_workers = max(1, min(max_workers, 16))
+            if settings.get("replies_use_persistent_profile", False) and settings.get("playwright_user_data_dir"):
+                if max_workers != 1:
+                    logger.warning("Persistent Playwright profile cannot be used in parallel. Forcing replies_workers=1.")
+                max_workers = 1
+            logger.info(
+                f"Scraping replies for {len(threads_with_replies)} threads in parallel (workers={max_workers}, skipped_zero={skipped_zero}, skip_zero={skip_zero})..."
+            )
+
+            def _scrape_one(thread_item: Dict[str, Any]) -> List[Dict[str, Any]]:
+                local_scraper = ThreadsScraper(
+                    settings=settings,
+                    config_dir=CONFIG_DIR,
+                    data_dir=DATA_DIR,
+                )
+                raw_replies = local_scraper.fetch_thread_replies(
+                    thread=thread_item,
+                    default_username=thread_item.get("username") or "",
+                    limit=settings.get("replies_limit"),
+                )
+                parsed_replies = [
+                    parser.parse_item(item, default_username=thread_item.get("username") or "") for item in raw_replies
+                ]
+                parsed_replies = [p for p in parsed_replies if p]
+                if not args.keep_empty:
+                    parsed_replies = [p for p in parsed_replies if (p.get("text") or "").strip()]
+                for reply in parsed_replies:
+                    reply["in_reply_to_id"] = thread_item.get("id")
+                    reply["in_reply_to_url"] = thread_item.get("url")
+                return parsed_replies
+
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = {executor.submit(_scrape_one, t): t for t in threads_with_replies}
+                for fut in as_completed(futures):
+                    thread_item = futures[fut]
+                    try:
+                        reply_results.extend(fut.result())
+                    except Exception as e:
+                        logger.exception(f"Failed to collect replies for thread {thread_item.get('id')}: {e}")
+        else:
+            logger.info("Skipping replies: no eligible threads.")
     # Export to /output
-    json_path = exporter.to_json(all_results, filename="threads_results.json")
-    csv_path = exporter.to_csv(all_results, filename="threads_results.csv")
+    thread_columns = ["id", "username", "text", "like_count", "reply_count", "repost_count", "created_at", "url"]
+    json_path = exporter.to_json(thread_results, filename="threads_results.json")
+    csv_path = exporter.to_csv(thread_results, filename="threads_results.csv", columns=thread_columns)
     # Also create a processed/clean_threads.csv for convenience
-    processed_path = exporter.to_csv(all_results, filename="clean_threads.csv", subdir="data/processed")
+    processed_path = exporter.to_csv(
+        thread_results,
+        filename="clean_threads.csv",
+        subdir="data/processed",
+        columns=thread_columns,
+    )
     logger.info(f"Wrote JSON -> {json_path}")
     logger.info(f"Wrote CSV  -> {csv_path}")
     logger.info(f"Wrote processed CSV -> {processed_path}")
+
+    reply_json_path = None
+    reply_csv_path = None
+    if reply_results:
+        reply_columns = [
+            "id",
+            "username",
+            "text",
+            "like_count",
+            "reply_count",
+            "repost_count",
+            "created_at",
+            "url",
+            "in_reply_to_id",
+            "in_reply_to_url",
+        ]
+        reply_json_path = exporter.to_json(reply_results, filename="threads_replies.json")
+        reply_csv_path = exporter.to_csv(reply_results, filename="threads_replies.csv", columns=reply_columns)
+        logger.info(f"Wrote replies JSON -> {reply_json_path}")
+        logger.info(f"Wrote replies CSV  -> {reply_csv_path}")
+
+    # Per-username nested output (threads with replies under each post)
+    replies_by_parent: Dict[str, List[Dict[str, Any]]] = {}
+    for reply in reply_results:
+        parent_id = reply.get("in_reply_to_id")
+        if not parent_id:
+            continue
+        replies_by_parent.setdefault(str(parent_id), []).append(reply)
+
+    threads_by_user: Dict[str, List[Dict[str, Any]]] = {}
+    for thread in thread_results:
+        uname = thread.get("username") or ""
+        if not uname:
+            continue
+        thread_with_replies = {**thread, "replies": replies_by_parent.get(str(thread.get("id")), [])}
+        threads_by_user.setdefault(uname, []).append(thread_with_replies)
+
+    for uname, items in threads_by_user.items():
+        nested_payload = {"username": uname, "threads": items}
+        filename = f"threads_{uname}.json"
+        nested_path = exporter.to_json(nested_payload, filename=filename)
+        logger.info(f"Wrote per-user nested JSON -> {nested_path}")
     # Print a short completion message with summary stats
-    users = sorted({r["username"] for r in all_results})
+    users = sorted({r["username"] for r in thread_results})
     logger.info(
         json.dumps(
-            {"users": users, "total_items": len(all_results), "output_json": str(json_path), "output_csv": str(csv_path)},
+            {
+                "users": users,
+                "total_threads": len(thread_results),
+                "total_replies": len(reply_results),
+                "output_json": str(json_path),
+                "output_csv": str(csv_path),
+                "replies_json": str(reply_json_path) if reply_json_path else None,
+                "replies_csv": str(reply_csv_path) if reply_csv_path else None,
+            },
             indent=2,
         )
     )

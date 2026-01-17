@@ -18,11 +18,17 @@ class Exporter:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(items, f, ensure_ascii=False, indent=2)
         return path
-    def to_csv(self, items: List[Dict[str, Any]], filename: str = "threads_results.csv", subdir: Optional[str] = None) -> Path:
+    def to_csv(
+        self,
+        items: List[Dict[str, Any]],
+        filename: str = "threads_results.csv",
+        subdir: Optional[str] = None,
+        columns: Optional[List[str]] = None,
+    ) -> Path:
         path = self._resolve_path(filename, subdir=subdir)
         df = pd.DataFrame(items)
         # Ensure consistent column order
-        cols = ["id", "username", "text", "like_count", "reply_count", "repost_count", "created_at", "url"]
+        cols = columns or ["id", "username", "text", "like_count", "reply_count", "repost_count", "created_at", "url"]
         for c in cols:
             if c not in df.columns:
                 df[c] = None
