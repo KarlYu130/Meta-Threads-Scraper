@@ -48,15 +48,14 @@ Desktop.ini
 # Outputs
 output/
 
-# Processed/raw data (keep config, ignore generated artifacts)
-data/raw/
-data/processed/
+# All local data (scraped results, caches, profiles, proxies)
+data/
 
-# Playwright persistent browser profile (contains cookies/session)
-data/playwright-profile/
+# Optional media dumps / screenshots
+media/
 
-# Optional media dumps
-media/ss/
+# Local config overrides (keep secrets out of repo)
+config/settings.local.yaml
 
 # ==============================
 # Git
