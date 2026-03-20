@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -47,6 +48,12 @@ def parse_args(default_usernames: List[str]) -> argparse.Namespace:
         default=50,
         help="Max number of threads per user to collect (if supported by endpoint).",
     )
+    parser.add_argument(
+        "--post-url",
+        type=str,
+        default=None,
+        help="Scrape a single post and its replies by providing the post URL.",
+    )
 
     parser.add_argument(
         "--login",
@@ -77,7 +84,8 @@ def main():
     settings_path = CONFIG_DIR / "settings.yaml"
     settings = load_settings(settings_path)
     args = parse_args(settings.get("usernames", []))
-    if not args.usernames:
+    post_url = (args.post_url or "").strip()
+    if not args.usernames and not post_url:
         logger.error("No usernames provided via CLI or settings.yaml")
         sys.exit(1)
     # Merge CLI overrides into settings
@@ -110,31 +118,62 @@ def main():
     parser = ThreadsParser()
     exporter = Exporter(output_dir=OUTPUT_DIR, data_dir=DATA_DIR)
     thread_results: List[Dict[str, Any]] = []
-    for username in args.usernames:
-        try:
-            logger.info(f"Collecting threads for @{username} (offline={settings['use_offline']})")
-            raw_items = scraper.fetch_user_threads(username=username, limit=settings["limit"])
-            if settings.get("dump_raw_items", False):
-                dump_path = DATA_DIR / "raw" / f"raw_{username}.json"
-                try:
-                    with open(dump_path, "w", encoding="utf-8") as f:
-                        json.dump(raw_items, f, ensure_ascii=False, indent=2)
-                    logger.info(f"Wrote raw dump -> {dump_path}")
-                except Exception as e:
-                    logger.warning(f"Failed to write raw dump for @{username}: {e}")
-            parsed_items = [parser.parse_item(item, default_username=username) for item in raw_items]
-            parsed_items = [p for p in parsed_items if p]  # drop None
-            if not args.keep_empty:
-                parsed_items = [p for p in parsed_items if (p.get("text") or "").strip()]
-            thread_results.extend(parsed_items)
-        except Exception as e:
-            logger.exception(f"Failed to collect for @{username}: {e}")
+    if post_url:
+        if settings.get("use_offline", False):
+            logger.error("Post URL mode does not support offline data. Disable --offline to proceed.")
+            sys.exit(1)
+        logger.info(f"Collecting post from URL (offline={settings['use_offline']})")
+        raw_post = scraper.fetch_post_by_url(post_url=post_url)
+        if not raw_post:
+            logger.warning("No post data collected from the provided URL. Exiting.")
+            sys.exit(0)
+        if settings.get("dump_raw_items", False):
+            code_match = re.search(r"/post/([A-Za-z0-9_-]+)", post_url)
+            safe_code = code_match.group(1) if code_match else "post"
+            dump_path = DATA_DIR / "raw" / f"raw_post_{safe_code}.json"
+            try:
+                with open(dump_path, "w", encoding="utf-8") as f:
+                    json.dump(raw_post, f, ensure_ascii=False, indent=2)
+                logger.info(f"Wrote raw dump -> {dump_path}")
+            except Exception as e:
+                logger.warning(f"Failed to write raw dump for post: {e}")
+        user_match = re.search(r"/@([^/]+)/post/", post_url)
+        default_username = user_match.group(1) if user_match else ""
+        parsed_post = parser.parse_item(raw_post, default_username=default_username)
+        if not parsed_post:
+            logger.warning("Failed to parse the post from the provided URL. Exiting.")
+            sys.exit(0)
+        if not args.keep_empty and not (parsed_post.get("text") or "").strip():
+            logger.warning("Post text is empty and --keep-empty was not set. Exiting.")
+            sys.exit(0)
+        thread_results.append(parsed_post)
+    else:
+        for username in args.usernames:
+            try:
+                logger.info(f"Collecting threads for @{username} (offline={settings['use_offline']})")
+                raw_items = scraper.fetch_user_threads(username=username, limit=settings["limit"])
+                if settings.get("dump_raw_items", False):
+                    dump_path = DATA_DIR / "raw" / f"raw_{username}.json"
+                    try:
+                        with open(dump_path, "w", encoding="utf-8") as f:
+                            json.dump(raw_items, f, ensure_ascii=False, indent=2)
+                        logger.info(f"Wrote raw dump -> {dump_path}")
+                    except Exception as e:
+                        logger.warning(f"Failed to write raw dump for @{username}: {e}")
+                parsed_items = [parser.parse_item(item, default_username=username) for item in raw_items]
+                parsed_items = [p for p in parsed_items if p]  # drop None
+                if not args.keep_empty:
+                    parsed_items = [p for p in parsed_items if (p.get("text") or "").strip()]
+                thread_results.extend(parsed_items)
+            except Exception as e:
+                logger.exception(f"Failed to collect for @{username}: {e}")
     if not thread_results:
         logger.warning("No results collected. Exiting.")
         sys.exit(0)
 
     reply_results: List[Dict[str, Any]] = []
-    if settings.get("scrape_replies", False):
+    scrape_replies = bool(settings.get("scrape_replies", False)) or bool(post_url)
+    if scrape_replies:
         threads_with_replies = []
         skipped_zero = 0
         skip_zero = bool(settings.get("skip_zero_replies", False))

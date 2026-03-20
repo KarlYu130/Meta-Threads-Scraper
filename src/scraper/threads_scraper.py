@@ -97,6 +97,31 @@ class ThreadsScraper:
 
         return self._get_online_threads(username=username, limit=effective_limit)
 
+    def fetch_post_by_url(self, post_url: str) -> Optional[Dict[str, Any]]:
+        """Fetch a single post by its permalink URL."""
+        url = (post_url or "").strip()
+        if not url:
+            return None
+
+        url = self._normalize_url_string(url)
+        if not re.match(r"^https?://", url, flags=re.IGNORECASE):
+            if url.startswith("threads.net") or url.startswith("www.threads.net"):
+                url = f"https://{url}"
+            else:
+                url = f"{self.base_url.rstrip('/')}/{url.lstrip('/')}"
+
+        if "/post/" not in url:
+            return None
+
+        if self.use_offline:
+            return None
+
+        user_agent = self.profile_http_user_agent or None
+        items = self._fetch_posts_by_urls(post_urls=[url], fallback_url=url, limit=1, user_agent=user_agent)
+        if items:
+            return items[0]
+        return None
+
     def fetch_thread_replies(
         self,
         thread: Dict[str, Any],

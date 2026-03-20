@@ -36,6 +36,7 @@ Note: Reply scraping is still in progress and not reliable yet.
    - Example: python src/main.py --usernames example_user --limit 100
    - Example (two users + logged-in profile): python src/main.py --usernames example_user another_user --limit 50 --profile-dir data/playwright-profile
    - Example (offline test data): python src/main.py --offline --usernames example_user --limit 20
+   - Example (single post + replies): python src/main.py --post-url https://www.threads.net/@example_user/post/ABC123
 8) Find your results in output/ and data/processed.
 
 Login notes:
